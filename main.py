@@ -16,7 +16,6 @@ from apscheduler.schedulers.background import BackgroundScheduler
 TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
 TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 BOT_ID = os.environ.get("BOT_ID", "CAUTURONG BOT")
-PORT = int(os.environ.get("PORT", 10000))
 
 if not TELEGRAM_BOT_TOKEN:
     raise ValueError("Chưa cấu hình biến môi trường TELEGRAM_BOT_TOKEN!")
@@ -25,7 +24,7 @@ bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
 app = Flask(__name__)
 VN_TZ = pytz.timezone("Asia/Ho_Chi_Minh")
 
-# Thứ tự chạy cố định: Miền Nam -> Miền Trung -> Miền Bắc
+# Thứ tự cố định: Miền Nam -> Miền Trung -> Miền Bắc
 REGION_ORDER = ["mn", "mt", "mb"]
 REGION_NAMES = {
     "mn": "Miền Nam",
@@ -36,8 +35,6 @@ REGION_NAMES = {
 # --- LỊCH MỞ THƯỞNG & RSS THEO TỪNG ĐÀI ---
 # weekday(): 0=Thứ 2, 1=Thứ 3, 2=Thứ 4, 3=Thứ 5, 4=Thứ 6, 5=Thứ 7, 6=Chủ Nhật
 STATION_RSS = {
-    # Miền Bắc
-    "xsmb": ("Miền Bắc", "https://xskt.com.vn/rss-feed/mien-bac-xsmb.rss"),
     # Miền Nam
     "tphcm": ("TP. Hồ Chí Minh", "https://xskt.com.vn/rss-feed/tp-hcm-xshcm.rss"),
     "dongthap": ("Đồng Tháp", "https://xskt.com.vn/rss-feed/dong-thap-xsdt.rss"),
@@ -75,6 +72,8 @@ STATION_RSS = {
     "quangngai": ("Quảng Ngãi", "https://xskt.com.vn/rss-feed/quang-ngai-xsqng.rss"),
     "daknong": ("Đắk Nông", "https://xskt.com.vn/rss-feed/dak-nong-xsđno.rss"),
     "kontum": ("Kon Tum", "https://xskt.com.vn/rss-feed/kon-tum-xskt.rss"),
+    # Miền Bắc
+    "xsmb": ("Miền Bắc", "https://xskt.com.vn/rss-feed/mien-bac-xsmb.rss"),
 }
 
 SCHEDULE_BY_WEEKDAY = {
@@ -108,7 +107,6 @@ def get_stations_for_weekday(region: str, weekday: int):
     return SCHEDULE_BY_WEEKDAY[region][weekday]
 
 def get_next_draw_date_for_station(station_code: str, from_dt: datetime) -> datetime:
-    """Tìm ngày mở thưởng tiếp theo của đài kể từ from_dt."""
     for region in REGION_ORDER:
         for wd, codes in SCHEDULE_BY_WEEKDAY[region].items():
             if station_code in codes:
@@ -155,7 +153,6 @@ def parse_dd_mm(date_str: str, ref_year: int):
         return None
 
 def parse_full_prizes(desc_clean: str):
-    """Trích xuất đầy đủ các giải từ mô tả RSS (ĐB, 1..8)."""
     prize_labels = ["ĐB", "1", "2", "3", "4", "5", "6", "7", "8"]
     pattern = re.compile(r"\b(ĐB|[1-8]):\s*([^|]+?)(?=(?:\s+(?:ĐB|[1-8]):)|$)")
     matches = pattern.findall(desc_clean)
@@ -179,7 +176,6 @@ def parse_full_prizes(desc_clean: str):
     return db, g1, loto, ordered
 
 def fetch_station_history(station_code: str, limit: int = 20):
-    """Lấy lịch sử kết quả thực tế đầy đủ từ RSS, sắp xếp mới nhất lên đầu."""
     _, rss_url = STATION_RSS[station_code]
     headers = {"User-Agent": "Mozilla/5.0"}
     resp = requests.get(rss_url, headers=headers, timeout=15)
@@ -217,8 +213,7 @@ def has_actual_result_for_date(station_code: str, target_date) -> bool:
     history = fetch_station_history(station_code, limit=3)
     return any(item["parsed_date"] == target_date for item in history)
 
-def calc_pascal_pair(db: str, g1: str) -> tuple[str, str] | None:
-    """Tính cầu Pascal từ chuỗi Giải ĐB + Giải Nhất (cộng dồn mod 10 tới 2 chữ số)."""
+def calc_pascal_pair(db: str, g1: str):
     digits = [int(ch) for ch in f"{db}{g1}" if ch.isdigit()]
     if len(digits) < 3:
         return None
@@ -227,8 +222,7 @@ def calc_pascal_pair(db: str, g1: str) -> tuple[str, str] | None:
     pair = f"{digits[0]}{digits[1]}"
     return pair, pair[::-1]
 
-def calc_lo_gan(history: list, top_n: int = 4) -> list[str]:
-    """Thống kê số 2 chữ số vắng mặt lâu nhất trên chuỗi lịch sử của đài."""
+def calc_lo_gan(history: list, top_n: int = 4):
     if not history:
         return []
     total_draws = len(history)
@@ -241,7 +235,6 @@ def calc_lo_gan(history: list, top_n: int = 4) -> list[str]:
     gan_list = []
     for n in range(100):
         code = f"{n:02d}"
-        # idx=0 là kỳ mới nhất -> chưa về ở kỳ mới nhất tính là 1 kỳ gan
         gan_draws = last_seen_idx.get(code, total_draws)
         gan_list.append((gan_draws, code))
 
@@ -280,7 +273,6 @@ def format_soicau_block(station_code: str, station_name: str, history: list, fro
 
     pascal = calc_pascal_pair(latest["db"], latest["g1"])
     pascal_str = f"`{pascal[0]}` - `{pascal[1]}`" if pascal else "N/A"
-
     lo_gan_top = calc_lo_gan(history, top_n=4)
 
     return (
@@ -477,4 +469,17 @@ def wait_and_send_region(region: str, max_retries: int = 6, retry_seconds: int =
         print(f"[{REGION_NAMES[region]}] Gửi dự phòng lỗi: {e}")
 
 scheduler = BackgroundScheduler(timezone=VN_TZ)
-scheduler.add_job(wait_and_s
+scheduler.add_job(wait_and_send_region, "cron", args=["mn"], hour=16, minute=35)
+scheduler.add_job(wait_and_send_region, "cron", args=["mt"], hour=17, minute=35)
+scheduler.add_job(wait_and_send_region, "cron", args=["mb"], hour=18, minute=35)
+scheduler.start()
+
+# Khởi động luồng polling ngay khi module `app` được Gunicorn import
+def _start_telegram_polling():
+    bot.infinity_polling(timeout=60, long_polling_timeout=60)
+
+threading.Thread(target=_start_telegram_polling, daemon=True).start()
+
+@app.route("/")
+def health_check():
+    return f"{BOT_ID} is running!", 200
