@@ -1,413 +1,480 @@
 import os
 import re
 import time
-import sqlite3
 import threading
-from datetime import datetime, timezone, timedelta
-
+from collections import Counter
+from datetime import datetime, timedelta
+import pytz
 import requests
-import yfinance as yf
 from bs4 import BeautifulSoup
-from flask import Flask, request, jsonify
+from flask import Flask
+import telebot
+from telebot.types import InlineKeyboardMarkup, InlineKeyboardButton
+from apscheduler.schedulers.background import BackgroundScheduler
 
-# ==================== CẤU HÌNH HỆ THỐNG CAUTURONG ====================
-TELEGRAM_BOT_TOKEN = os.environ.get(
-    "TELEGRAM_BOT_TOKEN", "9032299426:AAHlXiRdw-BFO3gKtJ7ruAUPkWpUEU3QbUM"
-)
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "5931570040")
+# --- CẤU HÌNH HỆ THỐNG ---
+TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "")
 BOT_ID = os.environ.get("BOT_ID", "CAUTURONG BOT")
 PORT = int(os.environ.get("PORT", 10000))
 
-# 1 giờ gửi một lần (3600 giây)
-AUTO_INTERVAL_SECONDS = int(os.environ.get("AUTO_INTERVAL_SECONDS", 3600))
+if not TELEGRAM_BOT_TOKEN:
+    raise ValueError("Chưa cấu hình biến môi trường TELEGRAM_BOT_TOKEN!")
 
-DB_PATH = os.environ.get("DB_PATH", "cauturong_market.sqlite3")
-VN_TZ = timezone(timedelta(hours=7))
+bot = telebot.TeleBot(TELEGRAM_BOT_TOKEN)
+app = Flask(__name__)
+VN_TZ = pytz.timezone("Asia/Ho_Chi_Minh")
 
-CHOGIA_MOPS_URL = "https://chogia.vn/gia-xang-dau-singapore-hom-nay-38348/"
-STARFISH_MOPS_URL = "https://starfishmyanmar.com/market-price"
-GOLD_OFFSET = float(os.environ.get("GOLD_OFFSET", -10.36))
-
-# Tùy chỉnh qua Environment Variables trên Render (nếu để trống sẽ tự tính từ SQLite)
-CUSTOM_DELTA_RON92 = os.environ.get("DELTA_USD_RON92", "")
-CUSTOM_DELTA_RON95 = os.environ.get("DELTA_USD_RON95", "")
-CUSTOM_DELTA_D0 = os.environ.get("DELTA_USD_D0", "")
-
-CUSTOM_DIFF_RON92 = os.environ.get("DIFF_LINE_RON92", "")
-CUSTOM_DIFF_RON95 = os.environ.get("DIFF_LINE_RON95", "")
-CUSTOM_DIFF_D0 = os.environ.get("DIFF_LINE_D0", "")
-
-DELAY_NOTICE = os.environ.get(
-    "DELAY_NOTICE",
-    "(Dữ liệu tự động mỗi 60 phút. Dùng lệnh /checknow hoặc /giatien để kiểm tra ngay)",
-)
-
-BROWSER_HEADERS = {
-    "User-Agent": (
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-        "AppleWebKit/537.36 (KHTML, like Gecko) "
-        "Chrome/128.0.0.0 Safari/537.36"
-    ),
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-    "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+# Thứ tự chạy cố định: Miền Nam -> Miền Trung -> Miền Bắc
+REGION_ORDER = ["mn", "mt", "mb"]
+REGION_NAMES = {
+    "mn": "Miền Nam",
+    "mt": "Miền Trung",
+    "mb": "Miền Bắc",
 }
 
-app = Flask(__name__)
-db_lock = threading.Lock()
+# --- LỊCH MỞ THƯỞNG & RSS THEO TỪNG ĐÀI ---
+# weekday(): 0=Thứ 2, 1=Thứ 3, 2=Thứ 4, 3=Thứ 5, 4=Thứ 6, 5=Thứ 7, 6=Chủ Nhật
+STATION_RSS = {
+    # Miền Bắc
+    "xsmb": ("Miền Bắc", "https://xskt.com.vn/rss-feed/mien-bac-xsmb.rss"),
+    # Miền Nam
+    "tphcm": ("TP. Hồ Chí Minh", "https://xskt.com.vn/rss-feed/tp-hcm-xshcm.rss"),
+    "dongthap": ("Đồng Tháp", "https://xskt.com.vn/rss-feed/dong-thap-xsdt.rss"),
+    "camau": ("Cà Mau", "https://xskt.com.vn/rss-feed/ca-mau-xscm.rss"),
+    "bentre": ("Bến Tre", "https://xskt.com.vn/rss-feed/ben-tre-xsbtr.rss"),
+    "vungtau": ("Vũng Tàu", "https://xskt.com.vn/rss-feed/vung-tau-xsvt.rss"),
+    "baclieu": ("Bạc Liêu", "https://xskt.com.vn/rss-feed/bac-lieu-xsbl.rss"),
+    "dongnai": ("Đồng Nai", "https://xskt.com.vn/rss-feed/dong-nai-xsdn.rss"),
+    "cantho": ("Cần Thơ", "https://xskt.com.vn/rss-feed/can-tho-xsct.rss"),
+    "soctrang": ("Sóc Trăng", "https://xskt.com.vn/rss-feed/soc-trang-xsst.rss"),
+    "tayninh": ("Tây Ninh", "https://xskt.com.vn/rss-feed/tay-ninh-xstn.rss"),
+    "angiang": ("An Giang", "https://xskt.com.vn/rss-feed/an-giang-xsag.rss"),
+    "binhthuan": ("Bình Thuận", "https://xskt.com.vn/rss-feed/binh-thuan-xsbth.rss"),
+    "vinhlong": ("Vĩnh Long", "https://xskt.com.vn/rss-feed/vinh-long-xsvl.rss"),
+    "binhduong": ("Bình Dương", "https://xskt.com.vn/rss-feed/binh-duong-xsbd.rss"),
+    "travinh": ("Trà Vinh", "https://xskt.com.vn/rss-feed/tra-vinh-xstv.rss"),
+    "longan": ("Long An", "https://xskt.com.vn/rss-feed/long-an-xsla.rss"),
+    "binhphuoc": ("Bình Phước", "https://xskt.com.vn/rss-feed/binh-phuoc-xsbp.rss"),
+    "haugiang": ("Hậu Giang", "https://xskt.com.vn/rss-feed/hau-giang-xshg.rss"),
+    "tiengiang": ("Tiền Giang", "https://xskt.com.vn/rss-feed/tien-giang-xstg.rss"),
+    "kiengiang": ("Kiên Giang", "https://xskt.com.vn/rss-feed/kien-giang-xskg.rss"),
+    "dalat": ("Đà Lạt", "https://xskt.com.vn/rss-feed/da-lat-xsdl.rss"),
+    # Miền Trung
+    "thuathienhue": ("Thừa Thiên Huế", "https://xskt.com.vn/rss-feed/thua-thien-hue-xstth.rss"),
+    "phuyen": ("Phú Yên", "https://xskt.com.vn/rss-feed/phu-yen-xspy.rss"),
+    "daklak": ("Đắk Lắk", "https://xskt.com.vn/rss-feed/dak-lak-xsdlk.rss"),
+    "quangnam": ("Quảng Nam", "https://xskt.com.vn/rss-feed/quang-nam-xsqnm.rss"),
+    "danang": ("Đà Nẵng", "https://xskt.com.vn/rss-feed/da-nang-xsdng.rss"),
+    "khanhhoa": ("Khánh Hòa", "https://xskt.com.vn/rss-feed/khanh-hoa-xskh.rss"),
+    "binhdinh": ("Bình Định", "https://xskt.com.vn/rss-feed/binh-dinh-xsbdi.rss"),
+    "quangtri": ("Quảng Trị", "https://xskt.com.vn/rss-feed/quang-tri-xsqt.rss"),
+    "quangbinh": ("Quảng Bình", "https://xskt.com.vn/rss-feed/quang-binh-xsqb.rss"),
+    "gialai": ("Gia Lai", "https://xskt.com.vn/rss-feed/gia-lai-xsgl.rss"),
+    "ninhthuan": ("Ninh Thuận", "https://xskt.com.vn/rss-feed/ninh-thuan-xsnt.rss"),
+    "quangngai": ("Quảng Ngãi", "https://xskt.com.vn/rss-feed/quang-ngai-xsqng.rss"),
+    "daknong": ("Đắk Nông", "https://xskt.com.vn/rss-feed/dak-nong-xsđno.rss"),
+    "kontum": ("Kon Tum", "https://xskt.com.vn/rss-feed/kon-tum-xskt.rss"),
+}
 
+SCHEDULE_BY_WEEKDAY = {
+    "mn": {
+        0: ["tphcm", "dongthap", "camau"],
+        1: ["bentre", "vungtau", "baclieu"],
+        2: ["dongnai", "cantho", "soctrang"],
+        3: ["tayninh", "angiang", "binhthuan"],
+        4: ["vinhlong", "binhduong", "travinh"],
+        5: ["tphcm", "longan", "binhphuoc", "haugiang"],
+        6: ["tiengiang", "kiengiang", "dalat"],
+    },
+    "mt": {
+        0: ["thuathienhue", "phuyen"],
+        1: ["daklak", "quangnam"],
+        2: ["danang", "khanhhoa"],
+        3: ["binhdinh", "quangtri", "quangbinh"],
+        4: ["gialai", "ninhthuan"],
+        5: ["danang", "quangngai", "daknong"],
+        6: ["thuathienhue", "khanhhoa", "kontum"],
+    },
+    "mb": {
+        0: ["xsmb"], 1: ["xsmb"], 2: ["xsmb"], 3: ["xsmb"],
+        4: ["xsmb"], 5: ["xsmb"], 6: ["xsmb"],
+    },
+}
 
-def now_vn_dt():
-    return datetime.now(VN_TZ)
+WEEKDAY_NAMES = ["Thứ 2", "Thứ 3", "Thứ 4", "Thứ 5", "Thứ 6", "Thứ 7", "Chủ Nhật"]
 
+def get_stations_for_weekday(region: str, weekday: int):
+    return SCHEDULE_BY_WEEKDAY[region][weekday]
 
-def init_db():
-    with db_lock:
-        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-        cur = conn.cursor()
-        cur.execute(
-            """
-            CREATE TABLE IF NOT EXISTS market_snapshots (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                recorded_at TEXT NOT NULL,
-                source TEXT NOT NULL,
-                symbol TEXT NOT NULL,
-                price REAL NOT NULL,
-                unit TEXT DEFAULT 'USD/bbl'
-            )
-            """
-        )
-        conn.commit()
-        conn.close()
+def get_next_draw_date_for_station(station_code: str, from_dt: datetime) -> datetime:
+    """Tìm ngày mở thưởng tiếp theo của đài kể từ from_dt."""
+    for region in REGION_ORDER:
+        for wd, codes in SCHEDULE_BY_WEEKDAY[region].items():
+            if station_code in codes:
+                for offset in range(1, 8):
+                    candidate = from_dt + timedelta(days=offset)
+                    if candidate.weekday() == wd:
+                        return candidate
+    return from_dt + timedelta(days=1)
 
-
-def save_snapshot(source, symbol, price, unit="USD/bbl"):
-    if price is None:
+# --- TIỆN ÍCH GỬI TIN NHẮN AN TOÀN GIỚI HẠN TELEGRAM ---
+def send_long_message(chat_id: int | str, text: str, max_len: int = 3900):
+    if len(text) <= max_len:
+        bot.send_message(chat_id, text, parse_mode="Markdown")
         return
-    with db_lock:
-        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-        cur = conn.cursor()
-        cur.execute(
-            """
-            INSERT INTO market_snapshots (recorded_at, source, symbol, price, unit)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (now_vn_dt().strftime("%Y-%m-%d %H:%M:%S"), source, symbol, float(price), unit),
-        )
-        conn.commit()
-        conn.close()
 
-
-def get_previous_price(symbol):
-    """Lấy giá gần nhất trước bản ghi vừa lưu để tính phần trăm và chênh lệch."""
-    with db_lock:
-        conn = sqlite3.connect(DB_PATH, check_same_thread=False)
-        cur = conn.cursor()
-        cur.execute(
-            """
-            SELECT price FROM market_snapshots
-            WHERE symbol = ?
-            ORDER BY id DESC
-            LIMIT 1 OFFSET 1
-            """,
-            (symbol,),
-        )
-        row = cur.fetchone()
-        conn.close()
-        return float(row[0]) if row else None
-
-
-def fetch_mops_chogia():
-    """Lấy giá xăng dầu MOPS Singapore từ ChoGia (RON92, RON95, Diesel, Jet)."""
-    data = {}
-    try:
-        resp = requests.get(CHOGIA_MOPS_URL, headers=BROWSER_HEADERS, timeout=15)
-        resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
-        text = " ".join(soup.get_text(" ").split())
-
-        key_map = [
-            (["ron 95", "ron95"], "RON95"),
-            (["ron 92", "ron92"], "RON92"),
-            (["diesel", "gasoil"], "DIESEL"),
-            (["jet"], "JET"),
-        ]
-        for patterns, norm_key in key_map:
-            if norm_key in data:
-                continue
-            for pat in patterns:
-                idx = text.lower().find(pat)
-                if idx != -1:
-                    snippet = text[idx : idx + 100]
-                    for token in snippet.replace(",", ".").split():
-                        cleaned = token.strip("$:()%-")
-                        try:
-                            val = float(cleaned)
-                            if 30.0 <= val <= 250.0:
-                                data[norm_key] = val
-                                break
-                        except ValueError:
-                            continue
-                if norm_key in data:
-                    break
-    except Exception as e:
-        print(f"[{BOT_ID}] Lỗi lấy dữ liệu ChoGia: {e}")
-    return data
-
-
-def fetch_mops_starfish():
-    """Lấy dữ liệu tham chiếu giá thị trường/nhiên liệu từ Starfish."""
-    found = {}
-    try:
-        resp = requests.get(STARFISH_MOPS_URL, headers=BROWSER_HEADERS, timeout=15)
-        resp.raise_for_status()
-        soup = BeautifulSoup(resp.text, "html.parser")
-        for row in soup.find_all(["tr", "li", "p", "div"]):
-            line = " ".join(row.get_text(" ").split())
-            if len(line) > 140:
-                continue
-            low = line.lower()
-            if any(k in low for k in ["ron92", "ron 92", "ron95", "ron 95", "diesel", "gasoil", "jet"]):
-                found[line[:70]] = line
-                if len(found) >= 8:
-                    break
-    except Exception as e:
-        print(f"[{BOT_ID}] Lỗi lấy dữ liệu Starfish: {e}")
-    return found
-
-
-def parse_starfish_mops(mops_sf):
-    """Trích xuất giá MOPS USD/BBL (RON92, RON95, DIESEL) từ dữ liệu Starfish."""
-    extracted = {}
-    for _, text in mops_sf.items():
-        low = text.lower()
-        bbl_match = re.search(r"usd/bbl[^0-9]*(\d+(?:\.\d{1,4})?)", low)
-        if bbl_match:
-            val = float(bbl_match.group(1))
+    chunks = []
+    current = ""
+    for line in text.split("\n"):
+        if len(current) + len(line) + 1 > max_len:
+            if current:
+                chunks.append(current)
+            current = line
         else:
-            nums = re.findall(r"\b(\d+(?:\.\d{1,4})?)\b", text)
-            float_nums = [float(n) for n in nums if 25.0 <= float(n) <= 250.0]
-            if not float_nums:
-                continue
-            val = float_nums[0]
+            current = f"{current}\n{line}" if current else line
+    if current:
+        chunks.append(current)
 
-        if not (25.0 <= val <= 250.0):
-            continue
+    for chunk in chunks:
+        bot.send_message(chat_id, chunk, parse_mode="Markdown")
+        time.sleep(0.4)
 
-        if ("ron 95" in low or "ron95" in low) and "RON95" not in extracted:
-            extracted["RON95"] = val
-        elif ("ron 92" in low or "ron92" in low) and "RON92" not in extracted:
-            extracted["RON92"] = val
-        elif ("diesel" in low or "gasoil" in low) and "DIESEL" not in extracted:
-            extracted["DIESEL"] = val
-    return extracted
-
-
-def fetch_yf_quotes():
-    """Lấy giá dầu WTI (CL=F), Brent (BZ=F) và Vàng (GC=F) qua yfinance."""
-    tickers = {
-        "WTI": "CL=F",
-        "Brent": "BZ=F",
-        "Gold": "GC=F",
-    }
-    quotes = {}
-    for label, sym in tickers.items():
-        try:
-            t = yf.Ticker(sym)
-            hist = t.history(period="2d", interval="1h")
-            if hist is not None and not hist.empty:
-                last_price = float(hist["Close"].dropna().iloc[-1])
-                if label == "Gold":
-                    last_price += GOLD_OFFSET
-                quotes[label] = round(last_price, 2)
-        except Exception as e:
-            print(f"[{BOT_ID}] Lỗi yfinance {sym}: {e}")
-    return quotes
-
-
-def format_platts_delta(current_val, prev_val, custom_delta):
-    if custom_delta.strip():
-        return custom_delta.strip()
-    if current_val is None or prev_val is None:
-        return "$0.00"
-    diff = current_val - prev_val
-    if diff < 0:
-        return f"-${abs(diff):.2f}"
-    return f"+${diff:.2f}"
-
-
-def format_diff_line(current_val, prev_val, custom_diff):
-    if custom_diff.strip():
-        return custom_diff.strip()
-    if current_val is None or prev_val is None or prev_val == 0:
-        return "chưa có biến động so với kỳ trước"
-    diff_usd = current_val - prev_val
-    pct = (diff_usd / prev_val) * 100.0
-    direction = "tăng" if diff_usd > 0 else ("giảm" if diff_usd < 0 else "đi ngang")
-    usd_sign = "+" if diff_usd > 0 else ("-" if diff_usd < 0 else "")
-    pct_sign = "+" if pct > 0 else ""
-    return f"{direction} ({usd_sign}${abs(diff_usd):.2f}) ({pct_sign}{pct:.2f}%)"
-
-
-def render_fuel_block(title, current_val, prev_val, custom_delta, custom_diff):
-    if current_val is None:
-        return [
-            f"*{title}*",
-            "▪ Platts Live : _Đang đồng bộ..._",
-            "▪ Chênh lệch : _Chưa có dữ liệu_",
-            "",
-        ]
-    delta_str = format_platts_delta(current_val, prev_val, custom_delta)
-    diff_str = format_diff_line(current_val, prev_val, custom_diff)
-    return [
-        f"*{title}*",
-        f"▪ Platts Live : `${current_val:.2f}` `({delta_str})`",
-        f"▪ Chênh lệch : *{diff_str}*",
-        "",
-    ]
-
-
-def build_market_report():
-    now_vn = now_vn_dt()
-    time_full = now_vn.strftime("%H:%M:%S %d/%m/%Y")
-
-    mops_cg = fetch_mops_chogia()
-    mops_sf = fetch_mops_starfish()
-    sf_prices = parse_starfish_mops(mops_sf)
-    yf_quotes = fetch_yf_quotes()
-
-    ron92_val = mops_cg.get("RON92") or sf_prices.get("RON92")
-    ron95_val = mops_cg.get("RON95") or sf_prices.get("RON95")
-    diesel_val = mops_cg.get("DIESEL") or mops_cg.get("GASOIL") or sf_prices.get("DIESEL")
-
-    prev_ron92 = get_previous_price("RON92")
-    prev_ron95 = get_previous_price("RON95")
-    prev_diesel = get_previous_price("DIESEL")
-
-    resolved_mops = {
-        "RON92": ron92_val,
-        "RON95": ron95_val,
-        "DIESEL": diesel_val,
-    }
-    for sym, val in resolved_mops.items():
-        if val is not None:
-            src = "ChoGia_MOPS" if sym in mops_cg else "Starfish_Fallback"
-            save_snapshot(src, sym, val, "USD/bbl")
-
-    for label, val in yf_quotes.items():
-        save_snapshot("yfinance", label, val, "USD")
-
-    lines = [
-        f"🔮 *{BOT_ID} — DỰ TÍNH GCS THEO PLATTS TRONG NGÀY*",
-        f"🗓️ Cập nhật lúc: `{time_full}` `(GMT+7)`",
-        f"🔔 _{DELAY_NOTICE}_",
-        "────────────────────",
-        "",
-    ]
-
-    lines.extend(
-        render_fuel_block(
-            "XĂNG RON 92",
-            ron92_val,
-            prev_ron92,
-            CUSTOM_DELTA_RON92,
-            CUSTOM_DIFF_RON92,
-        )
-    )
-    lines.extend(
-        render_fuel_block(
-            "XĂNG RON 95",
-            ron95_val,
-            prev_ron95,
-            CUSTOM_DELTA_RON95,
-            CUSTOM_DIFF_RON95,
-        )
-    )
-    lines.extend(
-        render_fuel_block(
-            "DẦU DO 0.05S",
-            diesel_val,
-            prev_diesel,
-            CUSTOM_DELTA_D0,
-            CUSTOM_DIFF_D0,
-        )
-    )
-
-    if yf_quotes:
-        lines.append("*DẦU THÔ & VÀNG QUỐC TẾ*")
-        for label, val in yf_quotes.items():
-            prev_q = get_previous_price(label)
-            q_diff = ""
-            if prev_q is not None and prev_q != 0:
-                d = val - prev_q
-                pct = (d / prev_q) * 100.0
-                d_sign = "+" if d >= 0 else ""
-                pct_sign = "+" if pct >= 0 else ""
-                q_diff = f" `({d_sign}{d:.2f} | {pct_sign}{pct:.2f}%)`"
-            lines.append(f"▪ {label} : `${val:,.2f}`{q_diff}")
-        lines.append("")
-
-    lines.append("_Mỗi 1 giờ/lần • Lệnh: `/giatien` • `/checknow`_")
-    return "\n".join(lines).strip()
-
-
-def send_telegram_message(text, chat_id=None):
-    target_chat = chat_id or TELEGRAM_CHAT_ID
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {
-        "chat_id": target_chat,
-        "text": text,
-        "parse_mode": "Markdown",
-        "disable_web_page_preview": True,
-    }
+# --- BỘ LẤY DỮ LIỆU THỰC TẾ & PHÂN TÍCH ---
+def parse_dd_mm(date_str: str, ref_year: int):
+    m = re.match(r"^(\d{1,2})/(\d{1,2})$", date_str.strip())
+    if not m:
+        return None
+    day, month = int(m.group(1)), int(m.group(2))
+    year = ref_year
+    if month == 12 and datetime.now(VN_TZ).month == 1:
+        year -= 1
     try:
-        r = requests.post(url, json=payload, timeout=15)
-        return r.json()
-    except Exception as e:
-        print(f"[{BOT_ID}] Lỗi gửi Telegram: {e}")
-        return {"ok": False, "error": str(e)}
+        return datetime(year, month, day).date()
+    except ValueError:
+        return None
 
+def parse_full_prizes(desc_clean: str):
+    """Trích xuất đầy đủ các giải từ mô tả RSS (ĐB, 1..8)."""
+    prize_labels = ["ĐB", "1", "2", "3", "4", "5", "6", "7", "8"]
+    pattern = re.compile(r"\b(ĐB|[1-8]):\s*([^|]+?)(?=(?:\s+(?:ĐB|[1-8]):)|$)")
+    matches = pattern.findall(desc_clean)
 
-def background_scheduler():
-    """Tự động gửi báo cáo mỗi 1 giờ (AUTO_INTERVAL_SECONDS = 3600)."""
-    while True:
+    prizes_map = {}
+    for label, raw_nums in matches:
+        nums = re.findall(r"\d+", raw_nums)
+        if nums:
+            prizes_map[label] = nums
+
+    ordered = []
+    for lbl in prize_labels:
+        if lbl in prizes_map:
+            title_lbl = "Giải ĐB" if lbl == "ĐB" else f"Giải {lbl}"
+            ordered.append((title_lbl, " - ".join(prizes_map[lbl])))
+
+    all_nums = [n for nums in prizes_map.values() for n in nums]
+    loto = [n[-2:] for n in all_nums if len(n) >= 2]
+    db = prizes_map.get("ĐB", [""])[0]
+    g1 = prizes_map.get("1", [""])[0]
+    return db, g1, loto, ordered
+
+def fetch_station_history(station_code: str, limit: int = 20):
+    """Lấy lịch sử kết quả thực tế đầy đủ từ RSS, sắp xếp mới nhất lên đầu."""
+    _, rss_url = STATION_RSS[station_code]
+    headers = {"User-Agent": "Mozilla/5.0"}
+    resp = requests.get(rss_url, headers=headers, timeout=15)
+    resp.encoding = "utf-8"
+    soup = BeautifulSoup(resp.content, "xml")
+    items = soup.find_all("item")
+
+    ref_year = datetime.now(VN_TZ).year
+    history = []
+    for item in items:
+        title = item.title.text.strip()
+        raw_desc = BeautifulSoup(item.description.text, "html.parser").get_text(" ", strip=True)
+
+        date_match = re.search(r"(\d{1,2}/\d{1,2})", title)
+        date_str = date_match.group(1) if date_match else ""
+        parsed_date = parse_dd_mm(date_str, ref_year) if date_str else None
+
+        db, g1, loto, ordered_prizes = parse_full_prizes(raw_desc)
+
+        if date_str and db and len(loto) >= 10:
+            history.append({
+                "date": date_str,
+                "parsed_date": parsed_date,
+                "db": db,
+                "g1": g1,
+                "de": db[-2:],
+                "loto": loto,
+                "prizes": ordered_prizes,
+            })
+
+    history.sort(key=lambda x: x["parsed_date"] or datetime.min.date(), reverse=True)
+    return history[:limit]
+
+def has_actual_result_for_date(station_code: str, target_date) -> bool:
+    history = fetch_station_history(station_code, limit=3)
+    return any(item["parsed_date"] == target_date for item in history)
+
+def calc_pascal_pair(db: str, g1: str) -> tuple[str, str] | None:
+    """Tính cầu Pascal từ chuỗi Giải ĐB + Giải Nhất (cộng dồn mod 10 tới 2 chữ số)."""
+    digits = [int(ch) for ch in f"{db}{g1}" if ch.isdigit()]
+    if len(digits) < 3:
+        return None
+    while len(digits) > 2:
+        digits = [(digits[i] + digits[i + 1]) % 10 for i in range(len(digits) - 1)]
+    pair = f"{digits[0]}{digits[1]}"
+    return pair, pair[::-1]
+
+def calc_lo_gan(history: list, top_n: int = 4) -> list[str]:
+    """Thống kê số 2 chữ số vắng mặt lâu nhất trên chuỗi lịch sử của đài."""
+    if not history:
+        return []
+    total_draws = len(history)
+    last_seen_idx = {}
+    for idx, rec in enumerate(history):
+        for num in set(rec["loto"]):
+            if num not in last_seen_idx:
+                last_seen_idx[num] = idx
+
+    gan_list = []
+    for n in range(100):
+        code = f"{n:02d}"
+        # idx=0 là kỳ mới nhất -> chưa về ở kỳ mới nhất tính là 1 kỳ gan
+        gan_draws = last_seen_idx.get(code, total_draws)
+        gan_list.append((gan_draws, code))
+
+    gan_list.sort(key=lambda x: (-x[0], x[1]))
+    return [f"`{code}` ({draws} kỳ)" for draws, code in gan_list[:top_n]]
+
+def format_full_result_block(station_name: str, record: dict) -> str:
+    prize_lines = [f"• *{lbl}:* `{vals}`" for lbl, vals in record["prizes"]]
+    loto_sorted = ", ".join(sorted(record["loto"]))
+    nhay = [k for k, v in Counter(record["loto"]).items() if v > 1]
+
+    return (
+        f"📋 *KẾT QUẢ THỰC TẾ {station_name.upper()} ({record['date']})*\n"
+        + "\n".join(prize_lines)
+        + f"\n🔢 *Lô tô ({len(record['loto'])} giải):* `{loto_sorted}`"
+        + f"\n🎯 *Đề:* `{record['de']}` | *Lô nhiều nháy:* {', '.join(nhay) if nhay else 'Không có'}"
+    )
+
+def format_soicau_block(station_code: str, station_name: str, history: list, from_dt: datetime) -> str:
+    if len(history) < 2:
+        return f"⚠️ *{station_name}*: Chưa đủ dữ liệu lịch sử để soi cầu."
+
+    latest = history[0]
+    prev = history[1]
+    next_draw_dt = get_next_draw_date_for_station(station_code, from_dt)
+    next_draw_str = f"{WEEKDAY_NAMES[next_draw_dt.weekday()]}, {next_draw_dt.strftime('%d/%m/%Y')}"
+
+    lo_roi = sorted(list(set(latest["loto"]) & set(prev["loto"])))
+    freq_7d = Counter(num for day in history[:7] for num in day["loto"])
+    top_3_hot = [f"`{num}` ({count} lần)" for num, count in freq_7d.most_common(3)]
+
+    cau_db_1 = latest["db"][0] + prev["db"][-1]
+    cau_db_2 = cau_db_1[::-1]
+    cham_de = latest["db"][len(latest["db"]) // 2]
+    btl = latest["db"][:2]
+
+    pascal = calc_pascal_pair(latest["db"], latest["g1"])
+    pascal_str = f"`{pascal[0]}` - `{pascal[1]}`" if pascal else "N/A"
+
+    lo_gan_top = calc_lo_gan(history, top_n=4)
+
+    return (
+        f"🔮 *SOI CẦU {station_name.upper()} — KỲ TIẾP THEO ({next_draw_str})*\n"
+        f"• Bạch thủ lô (đầu ĐB): `{btl}`\n"
+        f"• Song thủ lô (ghép ĐB): `{cau_db_1}` - `{cau_db_2}`\n"
+        f"• Cầu Pascal (ĐB + G1): {pascal_str}\n"
+        f"• Chạm Đề tham khảo: *Chạm {cham_de}*\n"
+        f"• Lô rơi kỳ trước: {', '.join([f'`{x}`' for x in lo_roi]) if lo_roi else 'Không có'}\n"
+        f"• Top lô chạy đều (7 kỳ): {', '.join(top_3_hot)}\n"
+        f"• Lô gan lâu chưa về: {', '.join(lo_gan_top)}"
+    )
+
+def build_station_full_and_soicau(station_code: str, from_dt: datetime, include_soicau: bool = True) -> str:
+    station_name, _ = STATION_RSS[station_code]
+    history = fetch_station_history(station_code, limit=20)
+    if not history:
+        return f"⚠️ Chưa lấy được kết quả thực tế cho *{station_name}*."
+
+    result_part = format_full_result_block(station_name, history[0])
+    if not include_soicau:
+        return result_part
+
+    soicau_part = format_soicau_block(station_code, station_name, history, from_dt)
+    return f"{result_part}\n\n{soicau_part}"
+
+def build_region_report(region: str, ref_dt: datetime, include_soicau: bool = True) -> str:
+    stations = get_stations_for_weekday(region, ref_dt.weekday())
+    blocks = [
+        build_station_full_and_soicau(code, ref_dt, include_soicau=include_soicau)
+        for code in stations
+    ]
+    title_mode = "KQ THỰC TẾ & SOI CẦU" if include_soicau else "KẾT QUẢ THỰC TẾ"
+    return (
+        f"🤖 *{BOT_ID} — {title_mode} {REGION_NAMES[region].upper()} ({WEEKDAY_NAMES[ref_dt.weekday()]}, {ref_dt.strftime('%d/%m')})*\n"
+        f"━━━━━━━━━━━━━━━━━━━━\n"
+        + ("\n\n" + "═" * 20 + "\n\n").join(blocks)
+        + "\n━━━━━━━━━━━━━━━━━━━━\n"
+        f"⚠️ _Dữ liệu từ KQ thực tế, chỉ mang tính tham khảo._"
+    )
+
+# --- GIAO DIỆN CHỌN ĐÀI ---
+def build_region_keyboard(mode: str):
+    kb = InlineKeyboardMarkup(row_width=3)
+    kb.add(
+        InlineKeyboardButton("1. Miền Nam", callback_data=f"{mode}|reg|mn"),
+        InlineKeyboardButton("2. Miền Trung", callback_data=f"{mode}|reg|mt"),
+        InlineKeyboardButton("3. Miền Bắc", callback_data=f"{mode}|reg|mb"),
+    )
+    return kb
+
+def build_stations_keyboard(mode: str, region: str, weekday: int):
+    stations = get_stations_for_weekday(region, weekday)
+    kb = InlineKeyboardMarkup(row_width=2)
+    buttons = [
+        InlineKeyboardButton(STATION_RSS[code][0], callback_data=f"{mode}|st|{code}")
+        for code in stations
+    ]
+    kb.add(*buttons)
+    if len(stations) > 1:
+        kb.add(InlineKeyboardButton(f"📌 Tất cả đài {REGION_NAMES[region]}", callback_data=f"{mode}|all|{region}"))
+    kb.add(InlineKeyboardButton("⬅️ Đổi miền", callback_data=f"{mode}|back|0"))
+    return kb
+
+# --- LỆNH TELEGRAM ---
+@bot.message_handler(commands=["start", "help"])
+def send_welcome(message):
+    text = (
+        f"Chào mừng đến với *{BOT_ID}*!\n"
+        "Luồng chuẩn: *KQ thực tế đầy đủ -> Soi cầu kỳ tiếp theo (Pascal, Lô gan)* theo thứ tự *Miền Nam -> Miền Trung -> Miền Bắc*.\n\n"
+        "• `/soicau` - Chọn miền/đài xem KQ thực tế & soi cầu kỳ tới\n"
+        "• `/kqxs` - Xem kết quả thực tế đầy đủ theo miền/đài\n"
+        "• `/chay3mien` - Chạy tuần tự MN -> MT -> MB (KQ + Soi cầu)\n"
+        "• `/lich` - Xem lịch mở thưởng các miền"
+    )
+    bot.reply_to(message, text, parse_mode="Markdown")
+
+@bot.message_handler(commands=["id"])
+def send_chat_id(message):
+    bot.reply_to(message, f"Chat ID của bạn là: `{message.chat.id}`", parse_mode="Markdown")
+
+@bot.message_handler(commands=["lich"])
+def send_schedule(message):
+    now = datetime.now(VN_TZ)
+    wd = now.weekday()
+    lines = [f"🗓 *LỊCH MỞ THƯỞNG ({WEEKDAY_NAMES[wd]} - {now.strftime('%d/%m')})*"]
+    for reg in REGION_ORDER:
+        names = ", ".join(STATION_RSS[c][0] for c in get_stations_for_weekday(reg, wd))
+        lines.append(f"• *{REGION_NAMES[reg]}:* {names}")
+    bot.reply_to(message, "\n".join(lines), parse_mode="Markdown")
+
+@bot.message_handler(commands=["soicau"])
+def cmd_soicau(message):
+    now = datetime.now(VN_TZ)
+    text = (
+        f"🔮 *KQ THỰC TẾ & SOI CẦU KỲ TỚI ({WEEKDAY_NAMES[now.weekday()]}, {now.strftime('%d/%m')})*\n"
+        "Chọn miền theo thứ tự *Miền Nam -> Miền Trung -> Miền Bắc*:"
+    )
+    bot.send_message(message.chat.id, text, parse_mode="Markdown", reply_markup=build_region_keyboard("soicau"))
+
+@bot.message_handler(commands=["kqxs"])
+def cmd_kqxs(message):
+    now = datetime.now(VN_TZ)
+    text = (
+        f"📋 *KẾT QUẢ THỰC TẾ ĐẦY ĐỦ ({WEEKDAY_NAMES[now.weekday()]}, {now.strftime('%d/%m')})*\n"
+        "Chọn miền để tra cứu:"
+    )
+    bot.send_message(message.chat.id, text, parse_mode="Markdown", reply_markup=build_region_keyboard("kqxs"))
+
+@bot.message_handler(commands=["chay3mien"])
+def cmd_run_all_3_regions(message):
+    bot.send_message(
+        message.chat.id,
+        "⏳ Đang gửi KQ thực tế đầy đủ + Soi cầu (Pascal, Lô gan) tuần tự *Miền Nam -> Miền Trung -> Miền Bắc*...",
+        parse_mode="Markdown",
+    )
+    now = datetime.now(VN_TZ)
+    for reg in REGION_ORDER:
         try:
-            report = build_market_report()
-            send_telegram_message(report, TELEGRAM_CHAT_ID)
+            report = build_region_report(reg, now, include_soicau=True)
+            send_long_message(message.chat.id, report)
+            time.sleep(1)
         except Exception as e:
-            print(f"[{BOT_ID}] Lỗi luồng tự động: {e}")
-        time.sleep(AUTO_INTERVAL_SECONDS)
+            bot.send_message(message.chat.id, f"⚠️ Lỗi {REGION_NAMES[reg]}: {e}")
 
+@bot.callback_query_handler(func=lambda call: True)
+def handle_callback(call):
+    mode, action, payload = call.data.split("|", 2)
+    now = datetime.now(VN_TZ)
 
-@app.route("/", methods=["GET"])
-def health_check():
-    return jsonify(
-        {
-            "status": "online",
-            "bot": BOT_ID,
-            "time_vn": now_vn_dt().strftime("%Y-%m-%d %H:%M:%S"),
-        }
-    ), 200
+    try:
+        if action == "back":
+            bot.edit_message_text(
+                "Chọn miền (Miền Nam -> Miền Trung -> Miền Bắc):",
+                call.message.chat.id,
+                call.message.message_id,
+                parse_mode="Markdown",
+                reply_markup=build_region_keyboard(mode),
+            )
+            return
 
+        if action == "reg":
+            bot.edit_message_text(
+                f"📍 *{REGION_NAMES[payload]}* — Chọn đài mở thưởng ({WEEKDAY_NAMES[now.weekday()]}):",
+                call.message.chat.id,
+                call.message.message_id,
+                parse_mode="Markdown",
+                reply_markup=build_stations_keyboard(mode, payload, now.weekday()),
+            )
+            return
 
-@app.route("/webhook", methods=["POST"])
-def telegram_webhook():
-    update = request.get_json(silent=True) or {}
-    message = update.get("message") or update.get("edited_message") or {}
-    chat_id = str(message.get("chat", {}).get("id", ""))
-    text = (message.get("text") or "").strip().lower()
+        bot.answer_callback_query(call.id, "Đang lấy KQ thực tế...")
 
-    if not chat_id or not text:
-        return jsonify({"ok": True}), 200
+        if action == "st":
+            content = build_station_full_and_soicau(payload, now, include_soicau=(mode == "soicau"))
+            send_long_message(call.message.chat.id, content + "\n\n_Số liệu chỉ mang tính tham khảo._")
 
-    cmd = text.split()[0].split("@")[0]
-    if cmd in ["/giatien", "/checknow", "/start"]:
-        report = build_market_report()
-        send_telegram_message(report, chat_id)
-    return jsonify({"ok": True}), 200
+        elif action == "all":
+            report = build_region_report(payload, now, include_soicau=(mode == "soicau"))
+            send_long_message(call.message.chat.id, report)
 
+    except Exception as e:
+        bot.send_message(call.message.chat.id, f"⚠️ Lỗi xử lý: {e}")
 
-init_db()
-threading.Thread(target=background_scheduler, daemon=True).start()
+# --- LUỒNG TỰ ĐỘNG THEO KẾT QUẢ THỰC TẾ: MN -> MT -> MB ---
+def wait_and_send_region(region: str, max_retries: int = 6, retry_seconds: int = 120):
+    if not TELEGRAM_CHAT_ID:
+        return
 
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=PORT)
+    now = datetime.now(VN_TZ)
+    today_date = now.date()
+    stations = get_stations_for_weekday(region, now.weekday())
+    anchor_station = stations[0]
+
+    for attempt in range(1, max_retries + 1):
+        try:
+            if has_actual_result_for_date(anchor_station, today_date):
+                report = build_region_report(region, now, include_soicau=True)
+                send_long_message(TELEGRAM_CHAT_ID, report)
+                return
+        except Exception as e:
+            print(f"[{REGION_NAMES[region]}] Lần thử {attempt} lỗi: {e}")
+
+        if attempt < max_retries:
+            time.sleep(retry_seconds)
+
+    try:
+        report = build_region_report(region, now, include_soicau=True)
+        send_long_message(
+            TELEGRAM_CHAT_ID,
+            f"ℹ️ _Chưa thấy bản tin đúng ngày {today_date.strftime('%d/%m')}, gửi theo KQ thực tế gần nhất:_\n\n" + report,
+        )
+    except Exception as e:
+        print(f"[{REGION_NAMES[region]}] Gửi dự phòng lỗi: {e}")
+
+scheduler = BackgroundScheduler(timezone=VN_TZ)
+scheduler.add_job(wait_and_s
